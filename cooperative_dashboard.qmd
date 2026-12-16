@@ -27,13 +27,27 @@ library(htmltools)
 library(duckdb)
 library(ggplot2)
 library(ggwaffle)
-
+library(showtext)
+library(cowplot)
+library(scales)
+library(plotly)
+library(htmltools)
+library(htmlwidgets)
+library(reactable)
+library(rmapshaper)
+library(lwgeom)
+library(stringr)
+font_add_google("Inter", "inter")
+showtext_auto()
 readRenviron(".Renviron")
+#census_api_key(census_api_key, install = TRUE, overwrite = )
 Sys.getenv("CENSUS_API_KEY")
 options(scipen = 999)
 #renv::init()
 #renv::snapshot()
 #rsconnect::writeManifest()
+options ("tigris_use_cache")
+
 ```
 
 ```{r theme, echo=FALSE}
@@ -118,13 +132,16 @@ f_footprint <- st_read(
   FROM staging_bdc_avail.bdc_fiber_fiber_dissolved;"
 )
 
-st_boundaries <- states(refresh=TRUE)
+st_boundaries <- states(refresh=TRUE, cb = FALSE)
 
 #load in ACS population data (calculated in Arc)
 us_pop <- get_estimates(geography = "us", product = "population") %>% 
   subset(variable == "POPESTIMATE") %>% select(value)
 us_pop <- as.vector(us_pop$value)
 
+
+us_hh <- get_acs(geography = "us",variables = "B11001_001", survey = "acs1", year = 2025) %>% select(estimate)
+us_hh <- as.vector(us_hh$estimate)
 #basemaps <- get_providers(version_num = NULL)
 ```
 
@@ -144,15 +161,117 @@ t_count <- coop %>%
   summarise(n = n_distinct(provider_id)) %>%
   pull(n)
 
-#what percent of hh's have access to fiber from any ISP?
+#load in fiber_stats table from postgres
+fiber_stats <- dbGetQuery(con, "SELECT * FROM analysis_summary.fiber_stats;")
 
+#load in co-op fiber stats table from postgres
+co_op_fiber_stats <- dbGetQuery(con, "SELECT * FROM analysis_summary.coop_techsummary WHERE tech_name = 'Optical Carrier; Fiber to the Premises';")
+
+#what percent of hh's have access to fiber from any ISP?
+fiber_hh <- (fiber_stats$hh_claimed/us_hh)*100
 
 #what percent of those hh's have fiber access from a co-op?
-
+coop_fiber_pct <- (co_op_fiber_stats$hh_claimed/fiber_stats$hh_claimed)*100
 
 ```
 
+
+
+```{r map rural service}
+
+blk <- dbGetQuery(dbcon, "
+  SELECT LPAD(block_id::text, 15, '0')  AS block_id,
+         LEFT(LPAD(block_id::text, 15, '0'), 2) AS state_fips,
+         BOOL_OR(coop_fiber > 0)     AS has_coop,
+         BOOL_OR(distinct_fiber > 0) AS has_fiber
+  FROM wireline_comp
+  WHERE urbancoretype = 'Rural'
+  GROUP BY 1, 2
+  HAVING BOOL_OR(coop_fiber > 0) OR BOOL_OR(distinct_fiber > 0);")
+
+state_lookup <- fips_codes %>% distinct(state_code, state)
+
+state_list <- blk %>%
+  distinct(state_fips) %>%
+  left_join(state_lookup, by = c("state_fips" = "state_code")) %>%
+  filter(!is.na(state))   # drops territories not in fips_codes' state set, if any
+
+dissolve_layer <- function(sf_blocks, ids) {
+  x <- sf_blocks[sf_blocks$GEOID20 %in% ids, "GEOID20"]
+  if (nrow(x) == 0) return(NULL)
+  x %>%
+    st_transform(4326) %>%
+    ms_dissolve() %>%
+    ms_simplify(keep = 0.1, keep_shapes = TRUE)
+}
+
+coop_list <- list()
+all_list  <- list()
+
+for (i in seq_len(nrow(state_list))) {
+  st  <- state_list$state[i]
+  fp  <- state_list$state_fips[i]
+  message("Processing ", st)
+
+  sb  <- blocks(state = st, year = 2024)
+  ids <- blk %>% filter(state_fips == fp)
+
+  coop_list[[st]] <- dissolve_layer(sb, ids$block_id[ids$has_coop])
+  all_list[[st]]  <- dissolve_layer(sb, ids$block_id[ids$has_fiber])
+
+  rm(sb, ids); gc()
+}
+
+rural_coop_mapped     <- do.call(rbind, compact(coop_list))
+rural_allfiber_mapped <- do.call(rbind, compact(all_list))
+
+#create the map
+# Combine into one layer with a category, so you get a legend
+# and control draw order (co-op last = on top)
+map_data <- bind_rows(
+  rural_allfiber_mapped %>% mutate(category = "Any fiber provider"),
+  rural_coop_mapped     %>% mutate(category = "Cooperative fiber")
+) %>%
+  select(category, geometry) %>%
+  mutate(category = factor(category,
+                           levels = c("Any fiber provider", "Cooperative fiber"))) %>%
+  shift_geometry(position = c("below"))
+
+rural_map <- ggplot() +
+  # base layer
+  geom_sf(data = shift_geometry(st_boundaries,position = c("below")), fill = "#f2f2f2", color = NA) +
+  # tracts, drawn in factor order so co-ops sit on top
+  geom_sf(data = map_data %>% arrange(category),
+          aes(fill = category, color = category),
+          linewidth = 0.05) +
+  # state outlines on top, no fill
+  geom_sf(data = st_boundaries, fill = NA, color = "white", linewidth = 0.3) +
+  scale_fill_manual(values  = c("Any fiber provider" = "#0B1F4B",
+                                "Cooperative fiber"  = "#ffd680")) +
+  scale_color_manual(values = c("Any fiber provider" = "#0B1F4B",
+                                "Cooperative fiber"  = "#ffd680"),
+                     guide = "none") +
+  coord_sf(
+    crs    = st_crs(map_data),
+    xlim   = c(-3112199, 2258154),
+    ylim   = c(-1697728, 1558935),
+    expand = FALSE )+  
+  theme_void() +
+  theme(
+    legend.position      = "top",            # or c(0.15, 0.12) to float it inside
+    legend.title         = element_blank(),
+    legend.text          = element_text(size = 18),
+    legend.key.size      = unit(0.4, "cm"),
+    legend.margin        = margin(2, 0, 0, 0),
+    plot.margin          = margin(0, 0, 2, 0)
+  )
+
+##ural_map
+#ggsave("rural_fiber.png", rural_map, width = 10, height = 6.5, units = "in", dpi = 300, bg = NULL, device="png")
+```
+
 ```{r service across rural locations, echo=FALSE, warning=FALSE}
+
 
 rural_service <- dbGetQuery(dbcon, 
               "SUMMARIZE (
@@ -222,7 +341,7 @@ INNER JOIN rural a ON a.block_id = b.block_id
 #convert that value to a vector
 rpop_v <- as_vector(rpop$pop)
 
-#calculate the total rural population with => 2 distinct wireline options 
+#calculate the total rural population with no wireline options 
 rpop_no <- dbGetQuery(dbcon, "
 WITH rural AS (
 SELECT        
@@ -299,24 +418,28 @@ waffle_data <- waffle_summary %>%
                           levels = c("Metro", "Micro", "Small-town", "Rural"))) %>%
   arrange(area)
 
-p <- ggplot(waffle_data, aes(x = x, y = y, fill = group)) +
+w <- ggplot(waffle_data, aes(x = x, y = y, fill = group)) +
   geom_tile(color = "white", linewidth = 0.5) +
   facet_wrap(~area, nrow = 1, strip.position = "bottom") +
   coord_equal() +
-  MetBrewer::scale_fill_met_d("Hiroshige", direction = 1) +
-  labs(title = "Co-op Presence Across Population Density",
-       subtitle = "Share of locations where at least one cooperative provider offers fiber Internet access",
-       fill = NULL) +
-  theme_minimal() +
+  scale_fill_manual(values = c("#ffd680", "#051C4A")) +
+  # labs(title = "Co-op Presence Across Population Density",
+  #      subtitle = "Share of locations where at least one cooperative provider offers fiber Internet access",
+  #      fill = NULL) +
+  theme_minimal(base_family = "inter") +
   theme(
     axis.title = element_blank(),
     axis.text = element_blank(),
     axis.ticks = element_blank(),
     panel.grid = element_blank(),
+    strip.text = element_text(size = 16),
     legend.position = "top",
     legend.title = element_blank(),
-    strip.text = element_text(size = 12)
-  )
+    legend.text = element_text(size = 20),
+    legend.key.size = unit(3, "lines"),
+    legend.spacing.x = unit(1, "lines")
+)
+
 
 ```
 
@@ -573,7 +696,7 @@ list(
 swatch <- function(color, label) {
   paste0(
     "<span style='display:inline-block;width:14px;height:14px;",
-    "background:", color, ";opacity:0.7;border:1px solid ", color, ";",
+    "background:", color, ";opacity:1;border:1px solid ", color, ";",
     "margin-right:6px;vertical-align:middle;'></span>", label
   )
 }
@@ -626,11 +749,14 @@ leaflet() %>%
 
 ```
 
-# View Cooperative Technologies
+# View Cooperative Technologies {orientation="columns"}
 
-## Row 1
+## Row 1 {width=30%}
 
-```{r}
+::: {.card title="Top 5 States by Cooperative Fiber Availability"}
+
+```{r lollipop}
+
 
 #get tech x state cooperative stats
 coop_tech_state <- dbGetQuery(con, "SELECT * FROM analysis_summary.coop_techstate_summary;") %>% rename("NAME" = "state_name") %>% mutate(locs_claimed = as.numeric(locs_claimed)) %>%
@@ -649,6 +775,82 @@ select(NAME:`Licensed-by-Rule Terrestrial Fixed Wireless`, INTPTLAT, INTPTLON) %
          "UFW" = "Unlicensed Terrestrial Fixed Wireless",
          "LBRFW" = "Licensed-by-Rule Terrestrial Fixed Wireless")
 
+#create df if the top 5 states with most cooperative fiber
+top5fiber <- coop_tech_state %>% arrange(desc(Fiber)) %>% slice_max(Fiber, n=5) %>% mutate(NAME = fct_reorder(NAME, Fiber))
+
+#load in tech codes to add tech definitions to page
+tech <- dbGetQuery(con, "SELECT * FROM lookup.tech_codes;")
+
+top <- ceiling(max(top5fiber$Fiber) / 10000) * 10000   # round max up to a nice number
+
+glow <- "#fbcc76"
+
+# Horizontal lollipop chart
+
+t <- ggplot(top5fiber, aes(x = Fiber, y = NAME)) +
+  geom_segment(aes(x = 0, xend = Fiber, yend = NAME), color = "#ffd680") +
+  geom_point(color = glow, size = 12, alpha = 0.03) +
+  geom_point(color = glow, size = 9,  alpha = 0.05) +
+  geom_point(color = glow, size = 5,  alpha = 0.08) +
+  geom_point(aes(text = paste0(NAME, ": ", scales::comma(Fiber))),
+             color = glow, size = 1) +
+  scale_x_continuous(
+    limits = c(0, top),
+    labels = label_number(scale_cut = cut_short_scale()),
+    breaks = function(lims) setdiff(extended_breaks()(lims), 0),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  theme_minimal(base_family = "inter") +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.ticks.y = element_blank(),
+    panel.background = element_rect(fill = "#2C3E50", color = NA),
+    axis.title.x = element_text(margin = margin(t = 14)),
+    axis.text.y  = element_text(margin = margin(r = 20))
+  ) +
+    labs(x = stringr::str_wrap("Locations with Cooperative Fiber Available", width = 20), y = NULL) 
+
+
+tf <- ggplotly(t, tooltip = "text") %>%
+  layout(
+    font   = list(family = "Inter, sans-serif"),
+    xaxis = list(
+      title = list(
+        text     = "Locations with Cooperative Fiber Available",
+        font     = list(family = "Inter, sans-serif"),
+        standoff = 20            # increase for more space
+      ),
+      automargin = TRUE          # makes room so the title isn't clipped
+    ),
+    yaxis = list(
+      tickfont  = list(family = "Inter, sans-serif"),
+      ticks     = "outside",
+      ticklen   = 15,                    # distance between labels and panel; increase for more space
+      tickcolor = "rgba(0,0,0,0)"        # makes the tick marks invisible, so only the spacing remains
+    )
+  ) %>%
+  style(hoverlabel = list(font = list(family = "Inter, sans-serif"))) %>%
+  prependContent(
+    tags$link(
+      rel  = "stylesheet",
+      href = "https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap"
+    )
+  )
+
+tf
+
+```
+ 
+:::
+
+## Row 2 {width=70%}
+
+::: {.card title="Cooperatives Use Different Technologies to Provide Internet Access"}
+
+```{r tech pie chart map}
+
+#prep data for state pie-chart map of tech
 coords <- st_coordinates(coop_tech_state)
 
 chartdata <- coop_tech_state %>%
@@ -678,6 +880,7 @@ colors <- c(
   LBRFW  = "#53ccdd",
   UFW    = "#cdf266"
 )
+
 
 #Set up the pop-up formatting
 popup_html <- apply(chartdata, 1, function(row) {
@@ -722,9 +925,28 @@ leaflet() %>%
     group = "State boundaries")
 
 
-
-
 ```
+
+::: {.card-footer}
+<details>
+<summary>What do these technology types mean?</summary>
+
+**Cable:** Fixed wireline service using coaxial cable or hybrid fiber-coaxial (e.g., DOCSISx).
+
+**Copper:** Fixed wireline service using copper wire (e.g., Asymmetric or Symmetric DSL, ethernet over copper, T-1, etc.).
+
+**Fiber:** Fixed wireline service using fiber to the home or business end user, but does not include "fiber to the curb"
+
+**UFW - Unlicensed Terrestrial Fixed Wireless:** Fixed wireless using entirely unlicensed spectrum.
+
+**LFW - Licensed Terrestrial Fixed Wireless:** Fixed wireless using licensed spectrum (including 3.5 GHz priority access licenses) or a hybrid, to make last-mile connections.
+
+**LBRFW - Licensed-by-Rule Terrestrial Fixed Wireless:** Fixed wireless using licensed-by-rule spectrum, or a hybrid with unlicensed, such as GAA in the 3.5 GHz CBRS band.
+
+</details>
+:::
+
+:::
 
 # Rural Connectivity {orientation="columns"}
 
@@ -753,9 +975,38 @@ list(
 
 ## Column 2 {width=75%}
 
-```{r waffle plot}
-p
+```{r map rural fiber}
+#| title: "Rural Fiber Access"
+
+rural_map
+
 ```
+
+::: {.card title="Cooperative Service Across Population Density"}
+
+*Share of locations where at least one cooperative provider offers fiber Internet access.*
+
+```{r waffle plot}
+w
+```
+
+::: {.card-footer}
+<details>
+<summary>What do these categories mean?</summary>
+
+**Metro:** An urban area of 50,000 or more people.
+
+**Micro:** An urban area of 10,000 to 49,999 people. 
+
+**Small town:** An urban area of 9,999 to 5,000 people.
+
+**Rural:** An area with less than 5,000 people.
+
+
+</details>
+:::
+
+:::
 
 # Funding {orientation="columns"}
 
@@ -766,7 +1017,8 @@ p
 #| title: "Cooperatives Awarded Federal Funds to Build Fiber"
 
 list(
-  value = providers_funded
+  value = providers_funded,
+  icon = "cash"
 )
 ```
 
@@ -775,7 +1027,8 @@ list(
 #| title: "Federal Programs Funding Cooperative Fiber"
 
 list(
-  value = total_programs
+  value = total_programs,
+  icon = "piggy-bank-fill"
 )
 ```
 
@@ -786,9 +1039,10 @@ list(
 #| title: "Federal Funding for Fiber"
 
 funds_by_coop_type %>%
-  arrange(program_acronym) %>%
-  select(coop_type, program_acronym, provider_count:locs_planned) %>%
-  gt(rowname_col = "program_acronym") %>%
+  mutate(program_name = str_to_title(program_name)) %>%
+  arrange(program_name) %>%
+  select(coop_type, program_name, provider_count:locs_planned) %>%
+  gt(rowname_col = "program_name") %>%
   tab_row_group(
     label = md("**Electric Cooperatives**"),
     rows = coop_type == "Electric",
@@ -805,7 +1059,7 @@ funds_by_coop_type %>%
     id = "tel-elec"
   ) %>%
   fmt_integer(columns = provider_count:locs_planned) %>%
-  cols_align(align = "left", columns = program_acronym) %>%
+  cols_align(align = "left", columns = program_name) %>%
   cols_align(align = "center", columns = provider_count:locs_planned) %>%
   row_group_order(groups = c("electric", "telephone", "tel-elec" )) %>%
   cols_hide(columns = coop_type) %>%
@@ -813,13 +1067,40 @@ funds_by_coop_type %>%
     provider_count = "Providers",
     project_count = "Projects",
     locs_planned = "Locations"
-  ) %>%
+  ) #%>%
   # grand_summary_rows(
   #   columns = count,
   #   fns = list(Total = ~sum(.)),
   #   fmt = ~fmt_integer(.)
   # ) %>%
   #opt_row_striping() %>%
-  my_gt_theme()
+  #my_gt_theme()
+
+```
+
+```{r reactable funding table, include=FALSE}
+
+#| title: "Cooperatives "
+#| 
+funds_by_coop_type %>%
+  mutate(program_name = str_to_title(program_name)) %>%
+  arrange(program_name) %>%
+  select(coop_type, program_name, provider_count:locs_planned) %>%
+  rename("Cooperatives" = "coop_type" ,"Program" = "program_name", "Providers" = "provider_count", "Projects" = "project_count", "Locations" = "locs_planned") %>%
+reactable(
+  groupBy = "Cooperatives",
+  paginateSubRows = FALSE,
+  columns = list(
+    Providers = colDef(format = colFormat(separators = TRUE), align = "center"),
+    Projects = colDef(format = colFormat(separators = TRUE), align = "center"),
+    Locations = colDef(format = colFormat(separators = TRUE), align = "center")), 
+  defaultPageSize = 3,
+  height = 800,
+  theme = reactableTheme(
+    style = list(fontFamily = "Inter, sans-serif"),
+    backgroundColor = "#ECF0F1"
+  )
+)
+  
 
 ```
